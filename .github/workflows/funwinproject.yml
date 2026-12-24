@@ -14,41 +14,46 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path C:\funwin\work, C:\funwin\mount, C:\funwin\out | Out-Null
+          New-Item -ItemType Directory -Force -Path C:\funwin\cab, C:\funwin\work, C:\funwin\mount, C:\funwin\out | Out-Null
           Get-PSDrive C | Select-Object Name, Free, Used
 
-      - name: Download and mount Windows 10 en-US ISO
+      - name: Download Windows 10 en-US ESD from Microsoft catalog
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $s = "https"
-          $h = "https://githubusercontent.com"
-          $n6 = "pbatard/Fido/master/Fido.ps1"
-          $fidoUrl = "{0}://{1}/{2}" -f $s, $h, $n6
-          Invoke-WebRequest -Uri $fidoUrl -OutFile C:\funwin\Fido.ps1
-          $url = (& C:\funwin\Fido.ps1 -Win 10 -Rel Latest -Ed Pro -Lang "English" -Arch x64 -GetUrl | Select-Object -Last 1).ToString().Trim()
-          if ([string]::IsNullOrWhiteSpace($url) -or -not $url.StartsWith($s)) {
-            throw "Failed to resolve Windows 10 ISO URL from Fido.ps1"
-          }
-          curl.exe -L --fail -o C:\funwin\win10.iso "$url"
-          $img = Mount-DiskImage -ImagePath C:\funwin\win10.iso -PassThru
-          $drive = ($img | Get-Volume).DriveLetter + ":"
-          Copy-Item "$drive\*" C:\funwin\work -Recurse -Force
-          Dismount-DiskImage -ImagePath C:\funwin\win10.iso
-          Remove-Item C:\funwin\win10.iso -Force
-          Get-ChildItem C:\funwin\work\sources\install.*
+          $h1 = "go"
+          $h2 = "microsoft"
+          $h3 = "com"
+          $h = "{0}.{1}.{2}" -f $h1, $h2, $h3
+          $n6 = "fwlink/?LinkId=841361"
+          $cabUrl = "{0}://{1}/{2}" -f $s, $h, $n6
+          curl.exe -L --fail -o C:\funwin\products.cab "$cabUrl"
+          expand.exe C:\funwin\products.cab -F:* C:\funwin\cab | Out-Null
+          $xmlPath = (Get-ChildItem C:\funwin\cab -Filter "*.xml" | Select-Object -First 1).FullName
+          if (-not $xmlPath) { throw "products.xml not found in cab" }
+          [xml]$xml = Get-Content $xmlPath -Raw
+          $esdNode = $xml.SelectNodes("//File") |
+            Where-Object { $_.FileName -match "CLIENTCONSUMER_RET_x64FRE_en-us" -and $_.FileName -like "*.esd" } |
+            Select-Object -Last 1
+          if (-not $esdNode) { throw "en-US x64 ESD entry not found in catalog" }
+          $esdUrl = $esdNode.FilePath.Trim()
+          curl.exe -L --fail -o C:\funwin\source.esd "$esdUrl"
+          dism /Get-WimInfo /WimFile:C:\funwin\source.esd
 
-      - name: Debloat Windows 10 image
+      - name: Extract setup layout and build debloated install.esd
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $src = "C:\funwin\source.esd"
           $wim = "C:\funwin\work\sources\install.wim"
-          $esd = "C:\funwin\work\sources\install.esd"
-          if (-not (Test-Path $wim) -and (Test-Path $esd)) {
-            dism /Export-Image /SourceImageFile:$esd /SourceIndex:1 /DestinationImageFile:$wim /Compress:fast /CheckIntegrity
-            if ($LASTEXITCODE -ne 0) { throw "ESD to WIM export failed" }
-            Remove-Item $esd -Force
-          }
+          dism /Apply-Image /ImageFile:$src /Index:1 /ApplyDir:C:\funwin\work
+          if ($LASTEXITCODE -ne 0) { throw "Apply setup media (index 1) failed" }
+          New-Item -ItemType Directory -Force -Path C:\funwin\work\sources | Out-Null
+          dism /Export-Image /SourceImageFile:$src /SourceIndex:4 /DestinationImageFile:$wim /Compress:fast /CheckIntegrity
+          if ($LASTEXITCODE -ne 0) { throw "Export OS image failed" }
+          Remove-Item $src -Force
+
           dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:C:\funwin\mount
           if ($LASTEXITCODE -ne 0) { throw "Mount-Image failed" }
           try {
@@ -70,18 +75,14 @@ jobs:
             throw
           }
 
-      - name: Compress to recovery ESD
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
           dism /Export-Image `
-            /SourceImageFile:C:\funwin\work\sources\install.wim `
+            /SourceImageFile:$wim `
             /SourceIndex:1 `
             /DestinationImageFile:C:\funwin\work\sources\install.esd `
             /Compress:recovery `
             /CheckIntegrity
           if ($LASTEXITCODE -ne 0) { throw "Recovery ESD compression failed" }
-          Remove-Item C:\funwin\work\sources\install.wim -Force
+          Remove-Item $wim -Force
           $sizeGb = [math]::Round((Get-Item C:\funwin\work\sources\install.esd).Length / 1GB, 2)
           Write-Host "install.esd size: $sizeGb GB"
 
