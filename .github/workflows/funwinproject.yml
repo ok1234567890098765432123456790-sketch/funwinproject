@@ -25,30 +25,52 @@ jobs:
 
           Get-PSDrive C | Select-Object Name, Free, Used
 
-      - name: Download Windows 10 catalog ESD
+      - name: Download catalog and Windows ESD
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $catalogUrl = "https://go.microsoft.com/fwlink/?LinkId=841361"
           $cabPath = "C:\funwin\products.cab"
+          $extractPath = "C:\funwin\catalog"
+          $catalogUrl = "https://go.microsoft.com/fwlink/?LinkId=841361"
 
-          curl.exe -L --fail --retry 3 --retry-delay 2 -o $cabPath $catalogUrl
+          New-Item -ItemType Directory -Force -Path $extractPath | Out-Null
+
+          curl.exe -L --fail --retry 3 --retry-delay 2 `
+            -o $cabPath `
+            $catalogUrl
+
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to download Windows catalog CAB"
           }
 
-          expand.exe $cabPath -F:* C:\funwin\cab
+          if (-not (Test-Path $cabPath) -or (Get-Item $cabPath).Length -lt 1000) {
+            throw "Downloaded CAB is missing or unexpectedly small"
+          }
+
+          Write-Host "CAB contents:"
+          & expand.exe -D $cabPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not list CAB contents"
+          }
+
+          & expand.exe -F:* $cabPath $extractPath
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to extract catalog CAB"
           }
 
-          $xmlPath = Get-ChildItem C:\funwin\cab -Filter "*.xml" -File |
+          $xmlPath = Get-ChildItem $extractPath -Recurse -File -Filter "*.xml" |
             Select-Object -First 1 -ExpandProperty FullName
 
           if (-not $xmlPath) {
-            throw "products.xml not found in catalog CAB"
+            Get-ChildItem $extractPath -Recurse -Force |
+              Select-Object FullName, Length |
+              Format-Table -AutoSize
+
+            throw "No XML was extracted from the CAB. The Microsoft catalog link may have changed."
           }
+
+          Write-Host "Using catalog XML: $xmlPath"
 
           [xml]$xml = Get-Content $xmlPath -Raw
 
@@ -60,19 +82,26 @@ jobs:
             Select-Object -Last 1
 
           if (-not $esdNode) {
-            throw "Could not find the requested en-US x64 ESD in catalog"
+            throw "Could not find the en-US x64 ESD entry in the catalog"
           }
 
           $esdUrl = $esdNode.FilePath.Trim()
-          if (-not $esdUrl.StartsWith("http")) {
-            throw "Catalog returned an unexpected ESD URL: $esdUrl"
+          if ($esdUrl -notmatch '^https?://') {
+            throw "Catalog returned an invalid ESD URL: $esdUrl"
           }
 
+          Write-Host "Downloading ESD from catalog URL"
+
           curl.exe -L --fail --retry 3 --retry-delay 2 `
-            -o C:\funwin\source.esd $esdUrl
+            -o C:\funwin\source.esd `
+            $esdUrl
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download source ESD"
+            throw "Failed to download Windows ESD"
+          }
+
+          if (-not (Test-Path C:\funwin\source.esd)) {
+            throw "Downloaded ESD file was not created"
           }
 
           dism /Get-WimInfo /WimFile:C:\funwin\source.esd
@@ -80,12 +109,11 @@ jobs:
             throw "DISM could not read the downloaded ESD"
           }
 
-      - name: Download official Windows 10 ISO
+      - name: Download official Windows ISO and copy its layout
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Microsoft's Media Creation Tool download page.
           $pageUrl = "https://www.microsoft.com/en-us/software-download/windows10"
           $response = Invoke-WebRequest -Uri $pageUrl -UseBasicParsing
 
@@ -95,33 +123,47 @@ jobs:
           ).Value
 
           if (-not $isoLink) {
-            throw "Could not obtain a direct ISO URL from the Microsoft page. The page may require a browser or may have changed."
+            throw "Could not find a direct ISO link on the Microsoft page. Microsoft may require a browser or may have changed the page."
           }
 
           curl.exe -L --fail --retry 3 --retry-delay 2 `
-            -o C:\funwin\windows10.iso $isoLink
+            -o C:\funwin\windows10.iso `
+            $isoLink
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download official Windows 10 ISO"
+            throw "Failed to download Windows ISO"
           }
 
-          $iso = Mount-DiskImage -ImagePath C:\funwin\windows10.iso -PassThru
+          $image = Mount-DiskImage -ImagePath C:\funwin\windows10.iso -PassThru
+
           try {
-            $volume = $iso | Get-Volume
+            $volume = $image | Get-Volume
+            if (-not $volume.DriveLetter) {
+              throw "Could not find a drive letter for the mounted ISO"
+            }
+
             $drive = "$($volume.DriveLetter):\"
 
-            if (-not (Test-Path "$drive\sources\install.wim") -and
-                -not (Test-Path "$drive\sources\install.esd")) {
-              throw "Mounted ISO does not contain sources\install.wim or install.esd"
+            if (-not (Test-Path "$drive\sources")) {
+              throw "Mounted ISO does not contain a sources directory"
             }
 
             robocopy $drive C:\funwin\work /E /COPY:DAT /R:2 /W:2
             if ($LASTEXITCODE -ge 8) {
-              throw "Failed to copy ISO contents (robocopy exit code $LASTEXITCODE)"
+              throw "Failed to copy ISO files. Robocopy exit code: $LASTEXITCODE"
             }
           }
           finally {
             Dismount-DiskImage -ImagePath C:\funwin\windows10.iso
+          }
+
+          foreach ($path in @(
+            "C:\funwin\work\boot\etfsboot.com",
+            "C:\funwin\work\efi\microsoft\boot\efisys.bin"
+          )) {
+            if (-not (Test-Path $path)) {
+              throw "Required boot file was not found: $path"
+            }
           }
 
       - name: Build modified Windows image
@@ -129,66 +171,69 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          $src = "C:\funwin\source.esd"
+          $sourceE esd = "C:\funwin\source.esd"
+          $sourceE esd = $sourceE esd.Replace(" ", "")
           $wim = "C:\funwin\work\sources\install.wim"
           $installEsd = "C:\funwin\work\sources\install.esd"
+          $mountDir = "C:\funwin\mount"
 
-          New-Item -ItemType Directory -Force -Path C:\funwin\work\sources | Out-Null
+          New-Item -ItemType Directory -Force -Path `
+            "C:\funwin\work\sources", `
+            $mountDir | Out-Null
 
-          $info = & dism /Get-WimInfo /WimFile:$src
+          # Укажи нужный индекс после просмотра списка индексов в предыдущем шаге.
+          # Индекс 4 не гарантирован для разных ESD.
+          $sourceIndex = 4
+
+          dism /Get-WimInfo /WimFile:$sourceE esd
           if ($LASTEXITCODE -ne 0) {
             throw "Could not inspect source ESD"
           }
 
-          $info | Out-Host
-
-          # Select the index explicitly. Change this value if the desired edition
-          # has a different index in the downloaded ESD.
-          $sourceIndex = 4
-
           dism /Export-Image `
-            /SourceImageFile:$src `
+            /SourceImageFile:$sourceE esd `
             /SourceIndex:$sourceIndex `
             /DestinationImageFile:$wim `
             /Compress:fast `
             /CheckIntegrity
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Failed to export Windows image index $sourceIndex"
+            throw "Failed to export ESD index $sourceIndex"
           }
 
-          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:C:\funwin\mount
+          dism /Mount-Image `
+            /ImageFile:$wim `
+            /Index:1 `
+            /MountDir:$mountDir
+
           if ($LASTEXITCODE -ne 0) {
-            throw "Failed to mount exported Windows image"
+            throw "Failed to mount Windows image"
           }
 
           $mounted = $true
 
           try {
-            # Conservative removal: keep the Store and framework packages,
-            # and remove only provisioned packages outside this allow-list.
             $keepPattern = "Microsoft.WindowsStore|Microsoft.DesktopAppInstaller|Microsoft.VCLibs|Microsoft.UI.Xaml"
-
-            $packages = Get-AppxProvisionedPackage -Path C:\funwin\mount
+            $packages = Get-AppxProvisionedPackage -Path $mountDir
 
             foreach ($package in $packages) {
               if ($package.PackageName -notmatch $keepPattern) {
                 Write-Host "Removing provisioned package: $($package.PackageName)"
 
                 Remove-AppxProvisionedPackage `
-                  -Path C:\funwin\mount `
+                  -Path $mountDir `
                   -PackageName $package.PackageName | Out-Null
               }
             }
 
-            $hivePath = "C:\funwin\mount\Windows\System32\config\SOFTWARE"
+            $hivePath = Join-Path $mountDir "Windows\System32\config\SOFTWARE"
             if (-not (Test-Path $hivePath)) {
-              throw "Offline SOFTWARE registry hive not found"
+              throw "Offline SOFTWARE registry hive was not found"
             }
 
             & reg.exe load HKLM\OFFSOFT $hivePath
             if ($LASTEXITCODE -ne 0) {
-              throw "Failed to load offline SOFTWARE hive"
+              throw "Failed to load offline registry hive"
             }
 
             try {
@@ -200,26 +245,26 @@ jobs:
                 /f
 
               if ($LASTEXITCODE -ne 0) {
-                throw "Failed to set offline telemetry policy"
+                throw "Failed to set telemetry policy"
               }
             }
             finally {
               & reg.exe unload HKLM\OFFSOFT
               if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Could not unload offline registry hive cleanly"
+                Write-Warning "Could not unload registry hive cleanly"
               }
             }
 
-            dism /Unmount-Image /MountDir:C:\funwin\mount /Commit
+            dism /Unmount-Image /MountDir:$mountDir /Commit
             if ($LASTEXITCODE -ne 0) {
-              throw "Failed to commit mounted Windows image"
+              throw "Failed to commit modified Windows image"
             }
 
             $mounted = $false
           }
           finally {
             if ($mounted) {
-              dism /Unmount-Image /MountDir:C:\funwin\mount /Discard
+              dism /Unmount-Image /MountDir:$mountDir /Discard
             }
           }
 
@@ -231,29 +276,18 @@ jobs:
             /CheckIntegrity
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Failed to export the modified image as install.esd"
+            throw "Failed to export modified image as install.esd"
           }
 
           Remove-Item $wim -Force
-          Remove-Item $src -Force
 
           $sizeGb = [math]::Round((Get-Item $installEsd).Length / 1GB, 2)
           Write-Host "Modified install.esd size: $sizeGb GB"
 
-      - name: Verify boot files and build ISO
+      - name: Install oscdimg and build ISO
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          $bootFile = "C:\funwin\work\boot\etfsboot.com"
-          $efiFile = "C:\funwin\work\efi\microsoft\boot\efisys.bin"
-          $installFile = "C:\funwin\work\sources\install.esd"
-
-          foreach ($path in @($bootFile, $efiFile, $installFile)) {
-            if (-not (Test-Path $path)) {
-              throw "Required ISO file is missing: $path"
-            }
-          }
 
           choco install windows-adk-oscdimg -y --no-progress
           if ($LASTEXITCODE -ne 0) {
@@ -268,7 +302,21 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
 
           if (-not $oscdimg) {
-            throw "oscdimg.exe not found after ADK installation"
+            throw "oscdimg.exe was not found"
+          }
+
+          $bootFile = "C:\funwin\work\boot\etfsboot.com"
+          $efiFile = "C:\funwin\work\efi\microsoft\boot\efisys.bin"
+          $isoPath = "C:\funwin\out\FunWinProject-en-US.iso"
+
+          foreach ($path in @(
+            $bootFile,
+            $efiFile,
+            "C:\funwin\work\sources\install.esd"
+          )) {
+            if (-not (Test-Path $path)) {
+              throw "Required ISO file is missing: $path"
+            }
           }
 
           & $oscdimg `
@@ -276,16 +324,16 @@ jobs:
             -o `
             -u2 `
             -udfver102 `
-            -bootdata:"2#p0,e,b$bootFile#pEF,e,b$efiFile" `
+            "-bootdata:2#p0,e,b$bootFile#pEF,e,b$efiFile" `
             C:\funwin\work `
-            C:\funwin\out\FunWinProject-en-US.iso
+            $isoPath
 
           if ($LASTEXITCODE -ne 0) {
             throw "oscdimg failed"
           }
 
-          if (-not (Test-Path C:\funwin\out\FunWinProject-en-US.iso)) {
-            throw "ISO was not created"
+          if (-not (Test-Path $isoPath)) {
+            throw "ISO output file was not created"
           }
 
       - name: Publish release
