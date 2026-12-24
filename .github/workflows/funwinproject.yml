@@ -1,0 +1,184 @@
+name: FunWinProject - Build Windows 10 ISO (en-US)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architecture (x64 or x86)"
+        required: true
+        default: "x64"
+        type: choice
+        options:
+          - x64
+          - x86
+      edition_name:
+        description: "Edition to keep (e.g. Windows 10 Pro or Windows 10 Home)"
+        required: true
+        default: "Windows 10 Pro"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Download official Windows 10 en-US ISO via Microsoft MCT
+        shell: pwsh
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\w\iso, C:\w\mount, C:\w\out | Out-Null
+          curl.exe -L --retry 3 -o C:\w\MediaCreationTool_22H2.exe "https://microsoft.com"
+          $mctArgs = @(
+            "/Eula", "Accept",
+            "/Retail",
+            "/MediaArch", $env:ARCH,
+            "/MediaLangCode", "en-US",
+            "/MediaEdition", "Professional",
+            "/Action", "CreateMedia",
+            "/MediaType", "Iso",
+            "/MediaPath", "C:\w\source.iso",
+            "/Quiet"
+          )
+          $proc = Start-Process -FilePath "C:\w\MediaCreationTool_22H2.exe" -ArgumentList $mctArgs -Wait -PassThru
+          if (-not (Test-Path "C:\w\source.iso")) {
+            throw "MediaCreationTool did not create C:\w\source.iso (exit code: $($proc.ExitCode))"
+          }
+          Remove-Item C:\w\MediaCreationTool_22H2.exe -Force
+          7z x C:\w\source.iso -oC:\w\iso -y | Out-Null
+          Remove-Item C:\w\source.iso -Force
+
+      - name: Export edition, strip bloat, and compress to recovery ESD
+        shell: pwsh
+        env:
+          EDITION_NAME: ${{ inputs.edition_name }}
+        run: |
+          $esd = "C:\w\iso\sources\install.esd"
+          $wim = "C:\w\iso\sources\install.wim"
+          $src = if (Test-Path $esd) { $esd } else { $wim }
+
+          $images = Get-WindowsImage -ImagePath $src
+          $match = $images | Where-Object { $_.ImageName -eq $env:EDITION_NAME } | Select-Object -First 1
+          if (-not $match) {
+            $match = $images | Where-Object { $_.ImageName -like "*Pro*" } | Select-Object -First 1
+          }
+          if (-not $match) {
+            $match = $images | Select-Object -First 1
+          }
+          $srcIndex = $match.ImageIndex
+          Write-Host "Exporting index $srcIndex ($($match.ImageName))..."
+
+          $workWim = "C:\w\work.wim"
+          dism /Export-Image /SourceImageFile:$src /SourceIndex:$srcIndex /DestinationImageFile:$workWim /Compress:fast /CheckIntegrity
+          Remove-Item $esd, $wim -Force -ErrorAction SilentlyContinue
+
+          dism /Mount-Wim /WimFile:$workWim /Index:1 /MountDir:C:\w\mount
+
+          dism /Image:C:\w\mount /Set-AllIntl:en-US
+          dism /Image:C:\w\mount /Set-SKUIntlDefaults:en-US
+          dism /Image:C:\w\mount /Set-InputLocale:0409:00000409
+          dism /Image:C:\w\mount /Set-UserLocale:en-US
+          dism /Image:C:\w\mount /Set-SysLocale:en-US
+          dism /Image:C:\w\mount /Set-TimeZone:"UTC"
+
+          $pkgs = Get-AppxProvisionedPackage -Path C:\w\mount
+          foreach ($pkg in $pkgs) {
+            if ($pkg.PackageName -notlike "*VCLibs*" -and $pkg.PackageName -notlike "*NET.Native*") {
+              Write-Host "Removing Appx: $($pkg.PackageName)"
+              Remove-AppxProvisionedPackage -Path C:\w\mount -PackageName $pkg.PackageName | Out-Null
+            }
+          }
+
+          $capPatterns = @(
+            "Browser.InternetExplorer",
+            "Hello.Face",
+            "MathRecognizer",
+            "Media.WindowsMediaPlayer",
+            "OneCoreUAP.OneSync",
+            "OpenSSH.Client",
+            "App.StepsRecorder",
+            "App.Support.QuickAssist",
+            "Microsoft.Windows.WordPad"
+          )
+          $caps = Get-WindowsCapability -Path C:\w\mount | Where-Object { $_.State -eq "Installed" }
+          foreach ($cap in $caps) {
+            foreach ($pat in $capPatterns) {
+              if ($cap.Name -like "*$pat*") {
+                Write-Host "Removing capability: $($cap.Name)"
+                Remove-WindowsCapability -Path C:\w\mount -Name $cap.Name | Out-Null
+                break
+              }
+            }
+          }
+
+          $extraPaths = @(
+            "C:\w\mount\Windows\SysWOW64\OneDriveSetup.exe",
+            "C:\w\mount\Windows\System32\OneDriveSetup.exe",
+            "C:\w\mount\Program Files (x86)\Microsoft\Edge",
+            "C:\w\mount\Program Files (x86)\Microsoft\EdgeCore",
+            "C:\w\mount\Program Files (x86)\Microsoft\EdgeUpdate"
+          )
+          foreach ($p in $extraPaths) {
+            if (Test-Path $p) {
+              takeown /f $p /r /d y | Out-Null
+              icacls $p /grant Administrators:F /t /q | Out-Null
+              Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          reg load HKLM\OFFLINE_SYS C:\w\mount\Windows\System32\config\SYSTEM
+          reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\DiagTrack" /v Start /t REG_DWORD /d 4 /f
+          reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\dmwappushservice" /v Start /t REG_DWORD /d 4 /f
+          reg unload HKLM\OFFLINE_SYS
+
+          reg load HKLM\OFFLINE_SW C:\w\mount\Windows\System32\config\SOFTWARE
+          reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f
+          reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\OneDrive" /v DisableFileSyncNGSC /t REG_DWORD /d 1 /f
+          reg unload HKLM\OFFLINE_SW
+
+          dism /Image:C:\w\mount /Cleanup-Image /StartComponentCleanup /ResetBase
+          dism /Unmount-Wim /MountDir:C:\w\mount /Commit
+
+          Write-Host "Compressing image to install.esd (recovery/LZMS)..."
+          dism /Export-Image /SourceImageFile:$workWim /SourceIndex:1 /DestinationImageFile:$esd /Compress:recovery /CheckIntegrity
+          Remove-Item $workWim -Force
+
+      - name: Build bootable ISO (BIOS + UEFI)
+        shell: pwsh
+        run: |
+          $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter oscdimg.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $oscdimg) {
+            choco install windows-adk-oscdimg -y --no-progress
+            $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter oscdimg.exe |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+
+          $etfs = "C:\w\iso\boot\etfsboot.com"
+          $efisys = "C:\w\iso\efi\microsoft\boot\efisys.bin"
+          & $oscdimg -m -o -u2 -udfver102 -lFUNWINPROJECT "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" C:\w\iso C:\w\out\FunWinProject-Win10-enUS.iso
+          Remove-Item C:\w\iso -Recurse -Force
+
+      - name: Publish ISO to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $iso = "C:\w\out\FunWinProject-Win10-enUS.iso"
+          $sizeBytes = (Get-Item $iso).Length
+          $sizeMB = [math]::Round($sizeBytes / 1MB, 1)
+          Write-Host "Final ISO size: $sizeMB MB"
+
+          $tag = "funwinproject-win10-${{ github.run_number }}"
+          if ($sizeBytes -lt 1950MB) {
+            gh release create $tag $iso --title "FunWinProject Win10 en-US #${{ github.run_number }} ($sizeMB MB)" --notes "FunWinProject build via GitHub Actions (en-US). Single ISO file."
+          } else {
+            7z a -mx0 -v1800m C:\w\out\FunWinProject-Win10-enUS.7z $iso
+            Remove-Item $iso -Force
+            $files = Get-ChildItem C:\w\out\FunWinProject-Win10-enUS.7z.* | ForEach-Object { $_.FullName }
+            gh release create $tag $files --title "FunWinProject Win10 en-US #${{ github.run_number }} ($sizeMB MB)" --notes "FunWinProject build via GitHub Actions (en-US). Split into 1800 MB parts; extract .001 with 7-Zip."
+          }
