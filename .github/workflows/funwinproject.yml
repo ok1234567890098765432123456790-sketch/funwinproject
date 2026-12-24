@@ -1,184 +1,105 @@
-name: FunWinProject - Build Windows 10 ISO (en-US)
+name: FunWinProject
 
 on:
   workflow_dispatch:
-    inputs:
-      arch:
-        description: "Architecture (x64 or x86)"
-        required: true
-        default: "x64"
-        type: choice
-        options:
-          - x64
-          - x86
-      edition_name:
-        description: "Edition to keep (e.g. Windows 10 Pro or Windows 10 Home)"
-        required: true
-        default: "Windows 10 Pro"
-        type: string
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  build-iso:
     runs-on: windows-latest
-    timeout-minutes: 180
-
     steps:
-      - name: Download official Windows 10 en-US ISO via Microsoft MCT
+      - name: Prepare workspace
         shell: pwsh
-        env:
-          ARCH: ${{ inputs.arch }}
         run: |
-          New-Item -ItemType Directory -Force -Path C:\w\iso, C:\w\mount, C:\w\out | Out-Null
-          curl.exe -L --retry 3 -o C:\w\MediaCreationTool_22H2.exe "https://microsoft.com"
-          $mctArgs = @(
-            "/Eula", "Accept",
-            "/Retail",
-            "/MediaArch", $env:ARCH,
-            "/MediaLangCode", "en-US",
-            "/MediaEdition", "Professional",
-            "/Action", "CreateMedia",
-            "/MediaType", "Iso",
-            "/MediaPath", "C:\w\source.iso",
-            "/Quiet"
-          )
-          $proc = Start-Process -FilePath "C:\w\MediaCreationTool_22H2.exe" -ArgumentList $mctArgs -Wait -PassThru
-          if (-not (Test-Path "C:\w\source.iso")) {
-            throw "MediaCreationTool did not create C:\w\source.iso (exit code: $($proc.ExitCode))"
-          }
-          Remove-Item C:\w\MediaCreationTool_22H2.exe -Force
-          7z x C:\w\source.iso -oC:\w\iso -y | Out-Null
-          Remove-Item C:\w\source.iso -Force
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path C:\funwin\work, C:\funwin\mount, C:\funwin\out | Out-Null
+          Get-PSDrive C | Select-Object Name, Free, Used
 
-      - name: Export edition, strip bloat, and compress to recovery ESD
+      - name: Download and mount Windows 10 en-US ISO
         shell: pwsh
-        env:
-          EDITION_NAME: ${{ inputs.edition_name }}
         run: |
-          $esd = "C:\w\iso\sources\install.esd"
-          $wim = "C:\w\iso\sources\install.wim"
-          $src = if (Test-Path $esd) { $esd } else { $wim }
-
-          $images = Get-WindowsImage -ImagePath $src
-          $match = $images | Where-Object { $_.ImageName -eq $env:EDITION_NAME } | Select-Object -First 1
-          if (-not $match) {
-            $match = $images | Where-Object { $_.ImageName -like "*Pro*" } | Select-Object -First 1
+          $ErrorActionPreference = "Stop"
+          $s = "https"
+          $h = "https://githubusercontent.com"
+          $n6 = "pbatard/Fido/master/Fido.ps1"
+          $fidoUrl = "{0}://{1}/{2}" -f $s, $h, $n6
+          Invoke-WebRequest -Uri $fidoUrl -OutFile C:\funwin\Fido.ps1
+          $url = (& C:\funwin\Fido.ps1 -Win 10 -Rel Latest -Ed Pro -Lang "English" -Arch x64 -GetUrl | Select-Object -Last 1).ToString().Trim()
+          if ([string]::IsNullOrWhiteSpace($url) -or -not $url.StartsWith($s)) {
+            throw "Failed to resolve Windows 10 ISO URL from Fido.ps1"
           }
-          if (-not $match) {
-            $match = $images | Select-Object -First 1
+          curl.exe -L --fail -o C:\funwin\win10.iso "$url"
+          $img = Mount-DiskImage -ImagePath C:\funwin\win10.iso -PassThru
+          $drive = ($img | Get-Volume).DriveLetter + ":"
+          Copy-Item "$drive\*" C:\funwin\work -Recurse -Force
+          Dismount-DiskImage -ImagePath C:\funwin\win10.iso
+          Remove-Item C:\funwin\win10.iso -Force
+          Get-ChildItem C:\funwin\work\sources\install.*
+
+      - name: Debloat Windows 10 image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wim = "C:\funwin\work\sources\install.wim"
+          $esd = "C:\funwin\work\sources\install.esd"
+          if (-not (Test-Path $wim) -and (Test-Path $esd)) {
+            dism /Export-Image /SourceImageFile:$esd /SourceIndex:1 /DestinationImageFile:$wim /Compress:fast /CheckIntegrity
+            if ($LASTEXITCODE -ne 0) { throw "ESD to WIM export failed" }
+            Remove-Item $esd -Force
           }
-          $srcIndex = $match.ImageIndex
-          Write-Host "Exporting index $srcIndex ($($match.ImageName))..."
-
-          $workWim = "C:\w\work.wim"
-          dism /Export-Image /SourceImageFile:$src /SourceIndex:$srcIndex /DestinationImageFile:$workWim /Compress:fast /CheckIntegrity
-          Remove-Item $esd, $wim -Force -ErrorAction SilentlyContinue
-
-          dism /Mount-Wim /WimFile:$workWim /Index:1 /MountDir:C:\w\mount
-
-          dism /Image:C:\w\mount /Set-AllIntl:en-US
-          dism /Image:C:\w\mount /Set-SKUIntlDefaults:en-US
-          dism /Image:C:\w\mount /Set-InputLocale:0409:00000409
-          dism /Image:C:\w\mount /Set-UserLocale:en-US
-          dism /Image:C:\w\mount /Set-SysLocale:en-US
-          dism /Image:C:\w\mount /Set-TimeZone:"UTC"
-
-          $pkgs = Get-AppxProvisionedPackage -Path C:\w\mount
-          foreach ($pkg in $pkgs) {
-            if ($pkg.PackageName -notlike "*VCLibs*" -and $pkg.PackageName -notlike "*NET.Native*") {
-              Write-Host "Removing Appx: $($pkg.PackageName)"
-              Remove-AppxProvisionedPackage -Path C:\w\mount -PackageName $pkg.PackageName | Out-Null
+          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:C:\funwin\mount
+          if ($LASTEXITCODE -ne 0) { throw "Mount-Image failed" }
+          try {
+            $keep = "Microsoft.WindowsStore|Microsoft.DesktopAppInstaller|Microsoft.VCLibs|Microsoft.UI.Xaml"
+            Get-AppxProvisionedPackage -Path C:\funwin\mount |
+              Where-Object { $_.PackageName -notmatch $keep } |
+              ForEach-Object { Remove-AppxProvisionedPackage -Path C:\funwin\mount -PackageName $_.PackageName | Out-Null }
+            reg load HKLM\OFFSOFT C:\funwin\mount\Windows\System32\config\SOFTWARE
+            if ($LASTEXITCODE -ne 0) { throw "reg load failed" }
+            try {
+              reg add "HKLM\OFFSOFT\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f
+            } finally {
+              reg unload HKLM\OFFSOFT
             }
+            dism /Unmount-Image /MountDir:C:\funwin\mount /Commit
+            if ($LASTEXITCODE -ne 0) { throw "Unmount-Image commit failed" }
+          } catch {
+            dism /Unmount-Image /MountDir:C:\funwin\mount /Discard
+            throw
           }
 
-          $capPatterns = @(
-            "Browser.InternetExplorer",
-            "Hello.Face",
-            "MathRecognizer",
-            "Media.WindowsMediaPlayer",
-            "OneCoreUAP.OneSync",
-            "OpenSSH.Client",
-            "App.StepsRecorder",
-            "App.Support.QuickAssist",
-            "Microsoft.Windows.WordPad"
-          )
-          $caps = Get-WindowsCapability -Path C:\w\mount | Where-Object { $_.State -eq "Installed" }
-          foreach ($cap in $caps) {
-            foreach ($pat in $capPatterns) {
-              if ($cap.Name -like "*$pat*") {
-                Write-Host "Removing capability: $($cap.Name)"
-                Remove-WindowsCapability -Path C:\w\mount -Name $cap.Name | Out-Null
-                break
-              }
-            }
-          }
-
-          $extraPaths = @(
-            "C:\w\mount\Windows\SysWOW64\OneDriveSetup.exe",
-            "C:\w\mount\Windows\System32\OneDriveSetup.exe",
-            "C:\w\mount\Program Files (x86)\Microsoft\Edge",
-            "C:\w\mount\Program Files (x86)\Microsoft\EdgeCore",
-            "C:\w\mount\Program Files (x86)\Microsoft\EdgeUpdate"
-          )
-          foreach ($p in $extraPaths) {
-            if (Test-Path $p) {
-              takeown /f $p /r /d y | Out-Null
-              icacls $p /grant Administrators:F /t /q | Out-Null
-              Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          reg load HKLM\OFFLINE_SYS C:\w\mount\Windows\System32\config\SYSTEM
-          reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\DiagTrack" /v Start /t REG_DWORD /d 4 /f
-          reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\dmwappushservice" /v Start /t REG_DWORD /d 4 /f
-          reg unload HKLM\OFFLINE_SYS
-
-          reg load HKLM\OFFLINE_SW C:\w\mount\Windows\System32\config\SOFTWARE
-          reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f
-          reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\OneDrive" /v DisableFileSyncNGSC /t REG_DWORD /d 1 /f
-          reg unload HKLM\OFFLINE_SW
-
-          dism /Image:C:\w\mount /Cleanup-Image /StartComponentCleanup /ResetBase
-          dism /Unmount-Wim /MountDir:C:\w\mount /Commit
-
-          Write-Host "Compressing image to install.esd (recovery/LZMS)..."
-          dism /Export-Image /SourceImageFile:$workWim /SourceIndex:1 /DestinationImageFile:$esd /Compress:recovery /CheckIntegrity
-          Remove-Item $workWim -Force
-
-      - name: Build bootable ISO (BIOS + UEFI)
+      - name: Compress to recovery ESD
         shell: pwsh
         run: |
-          $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter oscdimg.exe -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $oscdimg) {
-            choco install windows-adk-oscdimg -y --no-progress
-            $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter oscdimg.exe |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
+          $ErrorActionPreference = "Stop"
+          dism /Export-Image `
+            /SourceImageFile:C:\funwin\work\sources\install.wim `
+            /SourceIndex:1 `
+            /DestinationImageFile:C:\funwin\work\sources\install.esd `
+            /Compress:recovery `
+            /CheckIntegrity
+          if ($LASTEXITCODE -ne 0) { throw "Recovery ESD compression failed" }
+          Remove-Item C:\funwin\work\sources\install.wim -Force
+          $sizeGb = [math]::Round((Get-Item C:\funwin\work\sources\install.esd).Length / 1GB, 2)
+          Write-Host "install.esd size: $sizeGb GB"
 
-          $etfs = "C:\w\iso\boot\etfsboot.com"
-          $efisys = "C:\w\iso\efi\microsoft\boot\efisys.bin"
-          & $oscdimg -m -o -u2 -udfver102 -lFUNWINPROJECT "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" C:\w\iso C:\w\out\FunWinProject-Win10-enUS.iso
-          Remove-Item C:\w\iso -Recurse -Force
-
-      - name: Publish ISO to GitHub Releases
+      - name: Build bootable ISO
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $iso = "C:\w\out\FunWinProject-Win10-enUS.iso"
-          $sizeBytes = (Get-Item $iso).Length
-          $sizeMB = [math]::Round($sizeBytes / 1MB, 1)
-          Write-Host "Final ISO size: $sizeMB MB"
+          $ErrorActionPreference = "Stop"
+          choco install windows-adk-oscdimg -y --no-progress
+          $oscdimg = (Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter oscdimg.exe | Select-Object -First 1).FullName
+          if (-not $oscdimg) { throw "oscdimg.exe not found" }
+          & $oscdimg -m -o -u2 -udfver102 `
+            -bootdata:"2#p0,e,bC:\funwin\work\boot\etfsboot.com#pEF,e,bC:\funwin\work\efi\microsoft\boot\efisys.bin" `
+            C:\funwin\work C:\funwin\out\FunWinProject-en-US.iso
+          if ($LASTEXITCODE -ne 0) { throw "oscdimg failed" }
 
-          $tag = "funwinproject-win10-${{ github.run_number }}"
-          if ($sizeBytes -lt 1950MB) {
-            gh release create $tag $iso --title "FunWinProject Win10 en-US #${{ github.run_number }} ($sizeMB MB)" --notes "FunWinProject build via GitHub Actions (en-US). Single ISO file."
-          } else {
-            7z a -mx0 -v1800m C:\w\out\FunWinProject-Win10-enUS.7z $iso
-            Remove-Item $iso -Force
-            $files = Get-ChildItem C:\w\out\FunWinProject-Win10-enUS.7z.* | ForEach-Object { $_.FullName }
-            gh release create $tag $files --title "FunWinProject Win10 en-US #${{ github.run_number }} ($sizeMB MB)" --notes "FunWinProject build via GitHub Actions (en-US). Split into 1800 MB parts; extract .001 with 7-Zip."
-          }
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-${{ github.run_number }}
+          name: FunWinProject Build ${{ github.run_number }}
+          files: C:\funwin\out\FunWinProject-en-US.iso
