@@ -16,44 +16,61 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           New-Item -ItemType Directory -Force -Path `
-            C:\funwin\input, C:\funwin\work, C:\funwin\mount, C:\funwin\out |
-            Out-Null
+            C:\funwin, `
+            C:\funwin\work, `
+            C:\funwin\mount, `
+            C:\funwin\out | Out-Null
 
           Get-PSDrive C | Select-Object Name, Free, Used
 
-      - name: Get official Windows ISO
+      - name: Download official Windows 10 ISO
         shell: pwsh
-        env:
-          WINDOWS_ISO_URL: ${{ secrets.WINDOWS_ISO_URL }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_ISO_URL)) {
-            throw "Add WINDOWS_ISO_URL as a GitHub Actions secret. It must be a direct, temporary download URL for an official Windows 10 ISO."
+          # Загружаем страницу Microsoft и ищем ссылку на ISO.
+          # Если Microsoft изменит страницу или не отдаст прямую ссылку,
+          # шаг завершится с понятной ошибкой.
+          $pageUrl = "https://www.microsoft.com/en-us/software-download/windows10"
+          $response = Invoke-WebRequest -Uri $pageUrl -UseBasicParsing
+
+          $matches = [regex]::Matches(
+            $response.Content,
+            'https://[^"''\s<>]+\.iso(?:\?[^"''\s<>]*)?'
+          )
+
+          $isoUrl = $null
+          foreach ($match in $matches) {
+            if ($match.Value -match 'software-download|microsoft') {
+              $isoUrl = [System.Net.WebUtility]::HtmlDecode($match.Value)
+              break
+            }
           }
 
-          curl.exe --location --fail --retry 3 --retry-delay 3 `
-            --output C:\funwin\windows.iso `
-            $env:WINDOWS_ISO_URL
+          if (-not $isoUrl) {
+            throw "Microsoft did not provide a direct ISO link to this GitHub Actions runner. Their download page is not reliably automatable."
+          }
+
+          curl.exe -L --fail --retry 3 --retry-delay 3 `
+            -o C:\funwin\windows10.iso `
+            $isoUrl
 
           if ($LASTEXITCODE -ne 0) {
-            throw "ISO download failed"
+            throw "Windows ISO download failed"
           }
 
-          $iso = Get-Item C:\funwin\windows.iso
-          if ($iso.Length -lt 1GB) {
-            throw "Downloaded file is too small to be a Windows ISO ($($iso.Length) bytes)"
+          if ((Get-Item C:\funwin\windows10.iso).Length -lt 1GB) {
+            throw "Downloaded file is too small to be a Windows ISO"
           }
 
-          Write-Host "Downloaded ISO size: $([math]::Round($iso.Length / 1GB, 2)) GB"
-
-      - name: Copy official ISO contents
+      - name: Extract Windows installation media
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $image = Mount-DiskImage -ImagePath C:\funwin\windows.iso -PassThru
+          $image = Mount-DiskImage -ImagePath C:\funwin\windows10.iso -PassThru
 
           try {
             $volume = $image | Get-Volume
@@ -63,83 +80,81 @@ jobs:
 
             $source = "$($volume.DriveLetter):\"
             robocopy $source C:\funwin\work /E /COPY:DAT /R:2 /W:2
+
             if ($LASTEXITCODE -ge 8) {
               throw "robocopy failed with exit code $LASTEXITCODE"
             }
           }
           finally {
-            Dismount-DiskImage -ImagePath C:\funwin\windows.iso
-          }
-
-          $installImage = @(
-            "C:\funwin\work\sources\install.esd",
-            "C:\funwin\work\sources\install.wim"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-          if (-not $installImage) {
-            throw "ISO has neither sources\install.esd nor sources\install.wim"
+            Dismount-DiskImage -ImagePath C:\funwin\windows10.iso
           }
 
           foreach ($path in @(
             "C:\funwin\work\boot\etfsboot.com",
-            "C:\funwin\work\efi\microsoft\boot\efisys.bin"
+            "C:\funwin\work\efi\microsoft\boot\efisys.bin",
+            "C:\funwin\work\sources"
           )) {
             if (-not (Test-Path $path)) {
-              throw "ISO is missing required boot file: $path"
+              throw "Required installation-media file or directory is missing: $path"
             }
           }
 
-          "INSTALL_IMAGE=$installImage" >> $env:GITHUB_ENV
-          Write-Host "Install image: $installImage"
-
-      - name: Show Windows editions
+      - name: Configure Windows image
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          dism /Get-WimInfo /WimFile:$env:INSTALL_IMAGE
-          if ($LASTEXITCODE -ne 0) {
-            throw "DISM could not read the install image"
+          $sources = "C:\funwin\work\sources"
+          $installEsd = Join-Path $sources "install.esd"
+          $installWim = Join-Path $sources "install.wim"
+          $sourceImage = $null
+
+          if (Test-Path $installEsd) {
+            $sourceImage = $installEsd
+          }
+          elseif (Test-Path $installWim) {
+            $sourceImage = $installWim
+          }
+          else {
+            throw "The ISO has neither sources\install.esd nor sources\install.wim"
           }
 
-      - name: Modify Windows image
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
+          Write-Host "Available Windows editions:"
+          dism /Get-WimInfo /WimFile:$sourceImage
+          if ($LASTEXITCODE -ne 0) {
+            throw "DISM could not read the installation image"
+          }
 
-          # Выбери индекс нужной редакции из шага Show Windows editions.
-          # По умолчанию используется индекс 1.
-          $sourceIndex = 1
-
-          $sourceImage = $env:INSTALL_IMAGE
-          $workWim = "C:\funwin\work\install-modified.wim"
+          # Берём индекс 1, чтобы не угадывать индекс редакции.
+          # Это изменит только первую редакцию из образа.
+          $index = 1
+          $workWim = "C:\funwin\work\install-funwin.wim"
           $mountDir = "C:\funwin\mount"
 
           dism /Export-Image `
             /SourceImageFile:$sourceImage `
-            /SourceIndex:$sourceIndex `
+            /SourceIndex:$index `
             /DestinationImageFile:$workWim `
             /Compress:fast `
             /CheckIntegrity
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Could not export source image index $sourceIndex"
+            throw "Could not export Windows image index $index"
           }
 
           dism /Mount-Image /ImageFile:$workWim /Index:1 /MountDir:$mountDir
           if ($LASTEXITCODE -ne 0) {
-            throw "Could not mount exported image"
+            throw "Could not mount Windows image"
           }
 
           $mounted = $true
-          try {
-            # Намеренно не удаляем все Appx-пакеты: широкое удаление может
-            # повредить Store, системные приложения или обслуживание Windows.
-            $hivePath = Join-Path $mountDir "Windows\System32\config\SOFTWARE"
 
-            & reg.exe load HKLM\FUNWIN_SOFTWARE $hivePath
+          try {
+            $hive = Join-Path $mountDir "Windows\System32\config\SOFTWARE"
+
+            & reg.exe load HKLM\FUNWIN_SOFTWARE $hive
             if ($LASTEXITCODE -ne 0) {
-              throw "Could not load offline SOFTWARE registry hive"
+              throw "Could not load the offline SOFTWARE registry hive"
             }
 
             try {
@@ -151,19 +166,19 @@ jobs:
                 /f
 
               if ($LASTEXITCODE -ne 0) {
-                throw "Could not set telemetry policy"
+                throw "Could not set the telemetry policy"
               }
             }
             finally {
               & reg.exe unload HKLM\FUNWIN_SOFTWARE
               if ($LASTEXITCODE -ne 0) {
-                throw "Could not unload offline registry hive"
+                throw "Could not unload the offline registry hive"
               }
             }
 
             dism /Unmount-Image /MountDir:$mountDir /Commit
             if ($LASTEXITCODE -ne 0) {
-              throw "Could not commit modified image"
+              throw "Could not commit the modified Windows image"
             }
 
             $mounted = $false
@@ -174,18 +189,11 @@ jobs:
             }
           }
 
-          $originalInstall = $env:INSTALL_IMAGE
-          $sourcesDir = "C:\funwin\work\sources"
+          # Заменяем исходные образы одной изменённой редакцией.
+          Remove-Item $installEsd, $installWim -Force -ErrorAction SilentlyContinue
+          Move-Item $workWim $installWim
 
-          # Удаляем прежний install.esd/install.wim из ISO-layout.
-          Get-ChildItem $sourcesDir -File |
-            Where-Object { $_.Name -in @("install.esd", "install.wim") } |
-            Remove-Item -Force
-
-          $newInstall = Join-Path $sourcesDir "install.wim"
-          Move-Item $workWim $newInstall
-
-          Write-Host "Created modified image: $newInstall"
+          Write-Host "Modified image saved to $installWim"
 
       - name: Install oscdimg and build ISO
         shell: pwsh
@@ -205,7 +213,7 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
 
           if (-not $oscdimg) {
-            throw "oscdimg.exe not found"
+            throw "oscdimg.exe was not found"
           }
 
           $bootFile = "C:\funwin\work\boot\etfsboot.com"
@@ -213,7 +221,10 @@ jobs:
           $isoPath = "C:\funwin\out\FunWinProject-en-US.iso"
 
           & $oscdimg `
-            -m -o -u2 -udfver102 `
+            -m `
+            -o `
+            -u2 `
+            -udfver102 `
             "-bootdata:2#p0,e,b$bootFile#pEF,e,b$efiFile" `
             C:\funwin\work `
             $isoPath
@@ -226,13 +237,13 @@ jobs:
             throw "ISO was not created"
           }
 
-          Write-Host "ISO size: $([math]::Round((Get-Item $isoPath).Length / 1GB, 2)) GB"
+          Write-Host "ISO created: $isoPath"
+          Write-Host "Size: $([math]::Round((Get-Item $isoPath).Length / 1GB, 2)) GB"
 
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: funwin-${{ github.run_number }}
-          name: FunWinProject Build ${{ github.run_number }}
-          files: C:/funwin/out/FunWinProject-en-US.iso
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: FunWinProject-en-US
+          path: C:/funwin/out/FunWinProject-en-US.iso
+          if-no-files-found: error
+          retention-days: 7
